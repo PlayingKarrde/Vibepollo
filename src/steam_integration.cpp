@@ -420,11 +420,13 @@ namespace {
     return value;
   }
 
-  vdf_node parse_binary_vdf(
+  // Binary VDF keys are either indexes into appinfo.vdf's string table or,
+  // in shortcuts.vdf, NUL-terminated strings written inline (keys == nullptr).
+  vdf_node parse_binary_vdf_impl(
     const std::vector<std::uint8_t> &data,
     std::size_t &offset,
     std::size_t end,
-    const std::vector<std::string> &keys
+    const std::vector<std::string> *keys
   ) {
     vdf_node result;
     while (offset < end) {
@@ -432,15 +434,21 @@ namespace {
       if (type == 0x08) {
         return result;
       }
-      const auto key_index = read_u32(data, offset);
-      offset += 4;
-      if (key_index >= keys.size()) {
-        throw std::out_of_range("Steam appinfo key");
+      std::string key;
+      if (keys) {
+        const auto key_index = read_u32(data, offset);
+        offset += 4;
+        if (key_index >= keys->size()) {
+          throw std::out_of_range("Steam appinfo key");
+        }
+        key = (*keys)[key_index];
+      } else {
+        key = read_cstring(data, offset, end);
       }
       vdf_node value;
       switch (type) {
         case 0x00:
-          value = parse_binary_vdf(data, offset, end, keys);
+          value = parse_binary_vdf_impl(data, offset, end, keys);
           break;
         case 0x01:
           value.value = read_cstring(data, offset, end);
@@ -477,9 +485,18 @@ namespace {
         default:
           throw std::runtime_error("Unsupported Steam appinfo value type");
       }
-      result.children.emplace_back(keys[key_index], std::move(value));
+      result.children.emplace_back(std::move(key), std::move(value));
     }
     throw std::out_of_range("Unterminated Steam appinfo object");
+  }
+
+  vdf_node parse_binary_vdf(
+    const std::vector<std::uint8_t> &data,
+    std::size_t &offset,
+    std::size_t end,
+    const std::vector<std::string> &keys
+  ) {
+    return parse_binary_vdf_impl(data, offset, end, &keys);
   }
 
   std::string normalized_os(const vdf_node &launch) {
@@ -1007,6 +1024,93 @@ namespace platf::steam {
     return root;
   }
 
+  std::uint32_t shortcut_app_id(std::string_view exe, std::string_view name) {
+    std::uint32_t crc = 0xFFFFFFFFU;
+    const auto feed = [&crc](std::string_view text) {
+      for (const unsigned char c : text) {
+        crc ^= c;
+        for (int bit = 0; bit < 8; ++bit) {
+          crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+        }
+      }
+    };
+    feed(exe);
+    feed(name);
+    return (crc ^ 0xFFFFFFFFU) | 0x80000000U;
+  }
+
+  std::vector<game_t> parse_shortcuts(const std::vector<std::uint8_t> &data) {
+    std::size_t offset = 0;
+    const auto root = parse_binary_vdf_impl(data, offset, data.size(), nullptr);
+    const auto *list = find_case_insensitive(root, "shortcuts");
+    if (!list) {
+      return {};
+    }
+    const auto unquote = [](std::string value) {
+      if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+        value = value.substr(1, value.size() - 2);
+      }
+      return value;
+    };
+    const auto home = fs::path(env(
+#ifdef _WIN32
+      "USERPROFILE"
+#else
+      "HOME"
+#endif
+    ));
+    std::vector<game_t> result;
+    for (const auto &[index, entry] : list->children) {
+      (void) index;
+      const auto text = [&entry](std::string_view key) {
+        const auto *node = find_case_insensitive(entry, key);
+        return node ? node->value : std::string {};
+      };
+      const auto exe = text("Exe");
+      auto name = text("AppName");
+      if (const auto hidden = number(find_case_insensitive(entry, "IsHidden")); hidden && *hidden != 0) {
+        continue;
+      }
+      const auto executable = fs::path(unquote(exe));
+      std::error_code ec;
+      if (executable.empty() || (executable.is_absolute() && !fs::exists(executable, ec))) {
+        // Shortcuts have no install state; a vanished absolute target is
+        // the closest signal that the game was removed.
+        continue;
+      }
+      if (name.empty()) {
+        name = executable.stem().string();
+      }
+      std::uint32_t app_id = 0;
+      if (const auto stored = number(find_case_insensitive(entry, "appid")); stored && *stored <= UINT32_MAX) {
+        app_id = static_cast<std::uint32_t>(*stored);
+      }
+      if (!is_shortcut_app_id(app_id)) {
+        app_id = shortcut_app_id(exe, text("AppName"));
+      }
+      game_t game;
+      game.app_id = app_id;
+      game.stable_id = "steam:" + std::to_string(app_id);
+      game.name = std::move(name);
+      game.app_type = "shortcut";
+      game.installed = true;
+      game.last_played = number(find_case_insensitive(entry, "LastPlayTime")).value_or(0);
+      // StartDir lets process tracking associate the game's processes. A
+      // home or filesystem-root start directory would match unrelated
+      // processes, so only a specific game folder is used.
+      const auto start_dir = fs::path(unquote(text("StartDir")));
+      if (start_dir.is_absolute() && fs::is_directory(start_dir, ec)) {
+        const auto canonical = fs::weakly_canonical(start_dir, ec);
+        const auto canonical_home = home.empty() ? fs::path {} : fs::weakly_canonical(home, ec);
+        if (!ec && canonical != canonical.root_path() && canonical != canonical_home) {
+          game.install_dir = canonical;
+        }
+      }
+      result.push_back(std::move(game));
+    }
+    return result;
+  }
+
   std::vector<fs::path> default_library_roots() {
     std::vector<fs::path> roots;
 #ifdef _WIN32
@@ -1066,6 +1170,61 @@ namespace platf::steam {
 #endif
     return !default_library_roots().empty();
   }
+
+  namespace {
+    void add_shortcuts(const fs::path &steam_root, std::map<std::uint32_t, game_t> &found) {
+      std::error_code ec;
+      const auto userdata = steam_root / "userdata";
+      if (!fs::is_directory(userdata, ec)) {
+        return;
+      }
+      std::vector<fs::path> users;
+      for (const auto &user : fs::directory_iterator(userdata, ec)) {
+        if (ec) {
+          break;
+        }
+        if (user.is_directory(ec)) {
+          users.push_back(user.path());
+        }
+      }
+      // Deterministic order when two local accounts share a shortcut.
+      std::sort(users.begin(), users.end());
+      constexpr std::uintmax_t max_shortcuts_bytes = 16U * 1024U * 1024U;
+      for (const auto &user : users) {
+        const auto file = user / "config/shortcuts.vdf";
+        const auto size = fs::file_size(file, ec);
+        if (ec || size == 0 || size > max_shortcuts_bytes) {
+          ec.clear();
+          continue;
+        }
+        std::ifstream input(file, std::ios::binary);
+        if (!input) {
+          continue;
+        }
+        const std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char> {});
+        std::vector<game_t> shortcuts;
+        try {
+          shortcuts = parse_shortcuts(data);
+        } catch (...) {
+          // Steam rewrites this file in place; skip a torn read.
+          continue;
+        }
+        for (auto &game : shortcuts) {
+          if (found.contains(game.app_id)) {
+            continue;
+          }
+          const auto art = artwork_for(game.app_id, {}, {steam_root});
+          game.portrait_path = art.portrait;
+          game.boxart_path = art.portrait;
+          game.artwork_path = !art.portrait.empty() ? art.portrait : (!art.header.empty() ? art.header : art.icon);
+          game.artwork_format = art.format;
+          game.icon_path = art.icon;
+          game.header_path = art.header;
+          found.emplace(game.app_id, std::move(game));
+        }
+      }
+    }
+  }  // namespace
 
   std::vector<game_t> discover(const std::vector<fs::path> &requested_roots) {
 #ifdef _WIN32
@@ -1212,6 +1371,16 @@ namespace platf::steam {
         }
       }
     }
+    std::unordered_set<std::string> shortcut_roots;
+    for (const auto &root : roots) {
+      const auto apps = steamapps_for(root);
+      const auto steam_root = apps.empty() ? root : apps.parent_path();
+      std::error_code ec;
+      const auto key = fs::weakly_canonical(steam_root, ec).generic_string();
+      if (!ec && shortcut_roots.insert(key).second) {
+        add_shortcuts(steam_root, found);
+      }
+    }
 #ifndef _WIN32
     std::unordered_set<std::string> metadata_roots;
     for (const auto &root : roots) {
@@ -1296,7 +1465,10 @@ namespace platf::steam {
   }
 
   std::string launch_uri(std::uint32_t app_id) {
-    return app_id == 0 ? std::string {} : "steam://rungameid/" + std::to_string(app_id);
+    if (app_id == 0) {
+      return {};
+    }
+    return "steam://rungameid/" + (is_shortcut_app_id(app_id) ? std::to_string(shortcut_game_id(app_id)) : std::to_string(app_id));
   }
 
   std::string launch_command(std::uint32_t app_id) {
@@ -1317,6 +1489,10 @@ namespace platf::steam {
   #endif
     // Send the request directly to Steam. Desktop URI openers can exit
     // successfully even when KDE drops the handoff during an output switch.
+    // Non-Steam shortcuts are only reachable through Steam's rungameid URI.
+    if (is_shortcut_app_id(app_id)) {
+      return "steam " + launch_uri(app_id);
+    }
     return "steam -applaunch " + std::to_string(app_id);
 #endif
   }
@@ -1599,7 +1775,11 @@ namespace platf::steam {
       if (std::getenv("VIBEPOLLO_MACHINE_HOST")) {
         execl("/usr/libexec/vibeshine/vibepollo-session-exec", "vibepollo-session-exec", "steam", app_id_string.c_str(), static_cast<char *>(nullptr));
       } else {
-        execlp("steam", "steam", "-applaunch", app_id_string.c_str(), static_cast<char *>(nullptr));
+        if (is_shortcut_app_id(app_id)) {
+          execlp("steam", "steam", uri.c_str(), static_cast<char *>(nullptr));
+        } else {
+          execlp("steam", "steam", "-applaunch", app_id_string.c_str(), static_cast<char *>(nullptr));
+        }
       }
   #endif
       const int error = errno;

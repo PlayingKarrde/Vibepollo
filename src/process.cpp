@@ -1932,7 +1932,14 @@ namespace proc {
       const auto *steam_id_begin = _app.steam_id.data();
       const auto *steam_id_end = steam_id_begin + _app.steam_id.size();
       const auto parsed_steam_id = std::from_chars(steam_id_begin, steam_id_end, steam_app_id);
-      if (parsed_steam_id.ec == std::errc {} && parsed_steam_id.ptr == steam_id_end && steam_app_id != 0) {
+      if (parsed_steam_id.ec == std::errc {} && parsed_steam_id.ptr == steam_id_end && platf::steam::is_shortcut_app_id(steam_app_id)) {
+        // Steam owns a non-Steam shortcut's launch (its target, start
+        // directory and compatibility tool), so there is no direct command
+        // that could carry stream-owned environment into the game.
+        BOOST_LOG(warning)
+          << "Stream-owned launch features cannot activate for non-Steam shortcut " << steam_app_id
+          << "; it is launched through the running Steam client.";
+      } else if (parsed_steam_id.ec == std::errc {} && parsed_steam_id.ptr == steam_id_end && steam_app_id != 0) {
         const auto games = platf::steam::discover();
         const auto game = std::find_if(games.begin(), games.end(), [steam_app_id](const auto &candidate) {
           return candidate.app_id == steam_app_id && candidate.installed;

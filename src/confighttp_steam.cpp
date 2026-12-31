@@ -25,6 +25,10 @@ namespace confighttp {
   void bad_request(resp_https_t response, req_https_t request, const std::string &error_message = "Bad Request");
 
   namespace {
+    platf::steam::sync::policy::import_filter_t import_filter() {
+      return {config::steam.include_tools, config::steam.include_shortcuts};
+    }
+
     nlohmann::json game_json(const platf::steam::game_t &game) {
       nlohmann::json out;
       out["appid"] = game.app_id;
@@ -42,10 +46,11 @@ namespace confighttp {
       out["artwork_format"] = game.artwork_format;
       out["artwork_client_compatible"] = !game.artwork_client_path.empty();
       out["app_type"] = game.app_type;
+      out["shortcut"] = platf::steam::is_shortcut_app_id(game.app_id);
       out["installed"] = game.installed;
       out["last_played"] = game.last_played;
       out["playtime_minutes"] = game.playtime_minutes;
-      out["importable"] = platf::steam::sync::policy::is_importable(game, config::steam.include_tools);
+      out["importable"] = platf::steam::sync::policy::is_importable(game, import_filter());
       out["launch_uri"] = platf::steam::launch_uri(game.app_id);
       return out;
     }
@@ -58,23 +63,28 @@ namespace confighttp {
     try {
       const auto provider_available = platf::steam::available();
       auto found = platf::steam::discover();
-      const auto all_importable = platf::steam::sync::policy::filter_games(found, {}, config::steam.include_tools);
+      const auto all_importable = platf::steam::sync::policy::filter_games(found, {}, import_filter());
+      const auto shortcut_count = static_cast<std::size_t>(std::count_if(found.begin(), found.end(), [](const auto &game) {
+        return platf::steam::is_shortcut_app_id(game.app_id);
+      }));
+      // Shortcuts left out by the opt-in are reported separately, not as tools.
+      const auto skipped_shortcuts = config::steam.include_shortcuts ? std::size_t {0} : shortcut_count;
       const auto selected = platf::steam::sync::policy::select_games(
         found,
         config::steam.sync_all_installed,
         config::steam.recent_games,
         config::steam.recent_max_age_days,
         config::steam.exclude_games_meta,
-        config::steam.include_tools
+        import_filter()
       );
-      const auto selected_importable = platf::steam::sync::policy::filter_games(selected, {}, config::steam.include_tools);
-      const auto filtered = platf::steam::sync::policy::filter_games(selected, config::steam.exclude_games_meta, config::steam.include_tools);
-      const auto all_filtered = platf::steam::sync::policy::filter_games(found, config::steam.exclude_games_meta, config::steam.include_tools);
+      const auto selected_importable = platf::steam::sync::policy::filter_games(selected, {}, import_filter());
+      const auto filtered = platf::steam::sync::policy::filter_games(selected, config::steam.exclude_games_meta, import_filter());
+      const auto all_filtered = platf::steam::sync::policy::filter_games(found, config::steam.exclude_games_meta, import_filter());
       nlohmann::json exclusions = nlohmann::json::array();
       for (const auto &entry : config::steam.exclude_games_meta) {
         exclusions.push_back({{"id", entry.id}, {"name", entry.name}});
       }
-      nlohmann::json out {{"status", true}, {"provider", "steam"}, {"enabled", config::steam.enabled}, {"forced", false}, {"available", provider_available}, {"game_count", found.size()}, {"importable_game_count", filtered.size()}, {"tool_game_count", found.size() - all_importable.size()}, {"excluded_game_count", all_importable.size() - all_filtered.size()}, {"selected_game_count", selected_importable.size()}, {"exclude_games", std::move(exclusions)}, {"auto_sync", config::steam.auto_sync}, {"sync_all_installed", config::steam.sync_all_installed}, {"recent_games", config::steam.recent_games}, {"recent_max_age_days", config::steam.recent_max_age_days}, {"autosync_remove_uninstalled", config::steam.autosync_remove_uninstalled}, {"include_tools", config::steam.include_tools}};
+      nlohmann::json out {{"status", true}, {"provider", "steam"}, {"enabled", config::steam.enabled}, {"forced", false}, {"available", provider_available}, {"game_count", found.size()}, {"importable_game_count", filtered.size()}, {"tool_game_count", found.size() - all_importable.size() - skipped_shortcuts}, {"shortcut_game_count", shortcut_count}, {"excluded_game_count", all_importable.size() - all_filtered.size()}, {"selected_game_count", selected_importable.size()}, {"exclude_games", std::move(exclusions)}, {"auto_sync", config::steam.auto_sync}, {"sync_all_installed", config::steam.sync_all_installed}, {"recent_games", config::steam.recent_games}, {"recent_max_age_days", config::steam.recent_max_age_days}, {"autosync_remove_uninstalled", config::steam.autosync_remove_uninstalled}, {"include_tools", config::steam.include_tools}, {"include_shortcuts", config::steam.include_shortcuts}};
 #if defined(__linux__)
       out["forced"] = true;
       out["playnite_available"] = false;
@@ -109,7 +119,7 @@ namespace confighttp {
                              return (!entry.id.empty() && entry.id == std::to_string(game.app_id)) ||
                                     (entry.id.empty() && !entry.name.empty() && entry.name == game.name);
                            }) != config::steam.exclude_games_meta.end();
-        item["filtered"] = !platf::steam::sync::policy::is_importable(game, config::steam.include_tools);
+        item["filtered"] = !platf::steam::sync::policy::is_importable(game, import_filter());
         out["games"].push_back(std::move(item));
       }
       send_response(response, out);
@@ -141,17 +151,17 @@ namespace confighttp {
         config::steam.recent_games,
         config::steam.recent_max_age_days,
         config::steam.exclude_games_meta,
-        config::steam.include_tools
+        import_filter()
       );
       platf::steam::artwork::prepare(found, platf::appdata());
       std::lock_guard apps_lock {apps_file_mutex()};
       auto root = nlohmann::json::parse(file_handler::read_file(config::stream.file_apps.c_str()));
-      const bool changed = platf::steam::sync::policy::reconcile(root, found, !config::steam.sync_all_installed || config::steam.autosync_remove_uninstalled, config::steam.exclude_games_meta, config::steam.include_tools, config::steam.sync_all_installed ? "installed" : "recent");
+      const bool changed = platf::steam::sync::policy::reconcile(root, found, !config::steam.sync_all_installed || config::steam.autosync_remove_uninstalled, config::steam.exclude_games_meta, import_filter(), config::steam.sync_all_installed ? "installed" : "recent");
       if (changed && !refresh_client_apps_cache(root)) {
         bad_request(response, request, "Unable to save applications");
         return;
       }
-      const auto filtered = platf::steam::sync::policy::filter_games(found, config::steam.exclude_games_meta, config::steam.include_tools);
+      const auto filtered = platf::steam::sync::policy::filter_games(found, config::steam.exclude_games_meta, import_filter());
       send_response(response, nlohmann::json {{"status", true}, {"changed", changed}, {"game_count", found.size()}, {"importable_game_count", filtered.size()}});
     } catch (const std::exception &error) {
       bad_request(response, request, error.what());
@@ -195,7 +205,7 @@ namespace confighttp {
       const auto launchable = platf::steam::sync::policy::filter_games(
         platf::steam::discover(),
         config::steam.exclude_games_meta,
-        config::steam.include_tools
+        import_filter()
       );
       const auto installed = std::find_if(launchable.begin(), launchable.end(), [requested_id](const auto &game) {
         return game.app_id == requested_id;

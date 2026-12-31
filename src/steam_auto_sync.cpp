@@ -70,7 +70,7 @@ namespace platf::steam::autosync {
 
           if (epoch != observed_epoch) {
             observed_epoch = epoch;
-            // A provider-policy change (exclusions/include-tools/removal)
+            // A provider-policy change (exclusions/include-tools/shortcuts/removal)
             // must reconcile even when Steam's files did not change.
             have_fingerprint = false;
           }
@@ -88,7 +88,7 @@ namespace platf::steam::autosync {
                     settings.recent_games,
                     settings.recent_max_age_days,
                     settings.exclusions,
-                    settings.include_tools
+                    {settings.include_tools, settings.include_shortcuts}
                   );
                   platf::steam::artwork::prepare(games, platf::appdata());
                   std::lock_guard apps_lock {confighttp::apps_file_mutex()};
@@ -100,7 +100,7 @@ namespace platf::steam::autosync {
                       games,
                       !settings.sync_all_installed || settings.remove_uninstalled,
                       settings.exclusions,
-                      settings.include_tools,
+                      {settings.include_tools, settings.include_shortcuts},
                       settings.sync_all_installed ? "installed" : "recent"
                     );
                     if (changed && !confighttp::refresh_client_apps_cache(root)) {

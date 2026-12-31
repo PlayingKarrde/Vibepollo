@@ -1166,3 +1166,137 @@ TEST(SteamDiscovery, ReadsLastPlayedFromLocalUserData) {
   EXPECT_EQ(games[0].last_updated, 999);
   fs::remove_all(base);
 }
+
+namespace {
+  // Builders for shortcuts.vdf, whose binary keys are inline strings.
+  void shortcut_key(std::vector<std::uint8_t> &data, std::uint8_t type, std::string_view key) {
+    data.push_back(type);
+    append_string(data, key);
+  }
+
+  void shortcut_text(std::vector<std::uint8_t> &data, std::string_view key, std::string_view value) {
+    shortcut_key(data, 0x01, key);
+    append_string(data, value);
+  }
+
+  void shortcut_int(std::vector<std::uint8_t> &data, std::string_view key, std::uint32_t value) {
+    shortcut_key(data, 0x02, key);
+    append_u32(data, value);
+  }
+
+  struct test_shortcut {
+    std::optional<std::uint32_t> app_id;
+    std::string name;
+    std::string exe;
+    std::string start_dir;
+    std::uint32_t hidden = 0;
+    std::uint32_t last_played = 0;
+  };
+
+  std::vector<std::uint8_t> shortcuts_vdf(const std::vector<test_shortcut> &entries) {
+    std::vector<std::uint8_t> data;
+    shortcut_key(data, 0x00, "shortcuts");
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+      const auto &entry = entries[index];
+      shortcut_key(data, 0x00, std::to_string(index));
+      if (entry.app_id) {
+        shortcut_int(data, "appid", *entry.app_id);
+      }
+      shortcut_text(data, "AppName", entry.name);
+      shortcut_text(data, "Exe", entry.exe);
+      shortcut_text(data, "StartDir", entry.start_dir);
+      shortcut_text(data, "LaunchOptions", "");
+      shortcut_int(data, "IsHidden", entry.hidden);
+      shortcut_int(data, "LastPlayTime", entry.last_played);
+      shortcut_key(data, 0x00, "tags");
+      shortcut_text(data, "0", "favorite");
+      data.push_back(0x08);
+      data.push_back(0x08);
+    }
+    data.push_back(0x08);
+    data.push_back(0x08);
+    return data;
+  }
+}  // namespace
+
+TEST(SteamShortcuts, ComputesLegacyAppIdLikeSteam) {
+  // CRC-32 of the quoted Exe followed by AppName, with the top bit set.
+  const auto id = shortcut_app_id("\"/usr/bin/true\"", "Example");
+  EXPECT_TRUE(is_shortcut_app_id(id));
+  EXPECT_EQ(id, shortcut_app_id("\"/usr/bin/true\"", "Example"));
+  EXPECT_NE(id, shortcut_app_id("\"/usr/bin/true\"", "Other"));
+  // Standard CRC-32 check value for "123456789" is 0xCBF43926.
+  EXPECT_EQ(shortcut_app_id("12345", "6789"), 0xCBF43926U | 0x80000000U);
+  EXPECT_FALSE(is_shortcut_app_id(4183110));
+}
+
+TEST(SteamShortcuts, ParsesVisibleShortcutsAndSkipsMissingTargets) {
+  const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count() ^ static_cast<long long>(std::random_device {}());
+  const auto base = fs::temp_directory_path() / ("vibepollo-shortcuts-test-" + std::to_string(nonce));
+  std::error_code ec;
+  fs::create_directories(base / "Game", ec);
+  const auto exe = base / "Game" / "game.sh";
+  std::ofstream(exe) << "#!/bin/sh\n";
+
+  const auto data = shortcuts_vdf({
+    {.app_id = 3000000001U, .name = "Present", .exe = "\"" + exe.generic_string() + "\"", .start_dir = "\"" + (base / "Game").generic_string() + "\"", .last_played = 1700000000},
+    {.app_id = 3000000002U, .name = "Hidden", .exe = "\"" + exe.generic_string() + "\"", .hidden = 1},
+    {.app_id = 3000000003U, .name = "Removed", .exe = "\"" + (base / "missing.exe").generic_string() + "\""},
+    {.app_id = std::nullopt, .name = "Legacy", .exe = "flatpak", .start_dir = "\"/\""},
+  });
+  const auto games = parse_shortcuts(data);
+  ASSERT_EQ(games.size(), 2U);
+  EXPECT_EQ(games[0].app_id, 3000000001U);
+  EXPECT_EQ(games[0].name, "Present");
+  EXPECT_EQ(games[0].app_type, "shortcut");
+  EXPECT_TRUE(games[0].installed);
+  EXPECT_EQ(games[0].last_played, 1700000000U);
+  EXPECT_EQ(games[0].install_dir, fs::weakly_canonical(base / "Game"));
+  EXPECT_TRUE(games[0].launch_executable.empty());
+  EXPECT_EQ(games[1].app_id, shortcut_app_id("flatpak", "Legacy"));
+  // A filesystem-root start directory is never used for process tracking.
+  EXPECT_TRUE(games[1].install_dir.empty());
+  fs::remove_all(base, ec);
+}
+
+TEST(SteamShortcuts, DiscoveryIncludesShortcutsWithGridArtwork) {
+  const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count() ^ static_cast<long long>(std::random_device {}());
+  const auto base = fs::temp_directory_path() / ("vibepollo-shortcuts-discovery-" + std::to_string(nonce));
+  std::error_code ec;
+  fs::create_directories(base / "steamapps", ec);
+  fs::create_directories(base / "userdata/1234/config/grid", ec);
+  std::ofstream(base / "userdata/1234/config/grid/3000000001p.png") << "png";
+  const auto data = shortcuts_vdf({{.app_id = 3000000001U, .name = "Emulator", .exe = "emulator"}});
+  {
+    std::ofstream out(base / "userdata/1234/config/shortcuts.vdf", std::ios::binary);
+    out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+  }
+  // A truncated file from another account must not hide valid shortcuts.
+  fs::create_directories(base / "userdata/5678/config", ec);
+  std::ofstream(base / "userdata/5678/config/shortcuts.vdf", std::ios::binary) << std::string("\0shortcuts\0\0", 12);
+
+  const auto games = discover({base});
+  ASSERT_EQ(games.size(), 1U);
+  EXPECT_EQ(games[0].name, "Emulator");
+  EXPECT_EQ(games[0].stable_id, "steam:3000000001");
+  EXPECT_EQ(games[0].portrait_path.filename(), "3000000001p.png");
+  fs::remove_all(base, ec);
+}
+
+TEST(SteamShortcuts, LaunchesThroughRungameidUri) {
+  constexpr std::uint32_t id = 3000000001U;
+  const auto game_id = std::to_string((static_cast<std::uint64_t>(id) << 32) | 0x02000000U);
+  EXPECT_EQ(shortcut_game_id(id), (static_cast<std::uint64_t>(id) << 32) | 0x02000000U);
+  EXPECT_EQ(launch_uri(id), "steam://rungameid/" + game_id);
+#ifdef _WIN32
+  EXPECT_EQ(launch_command(id), "cmd /c start \"\" steam://rungameid/" + game_id);
+#elif defined(__APPLE__)
+  EXPECT_EQ(launch_command(id), "open steam://rungameid/" + game_id);
+#else
+  EXPECT_EQ(launch_command(id), "steam steam://rungameid/" + game_id);
+  game_t game;
+  game.app_id = id;
+  game.app_type = "shortcut";
+  EXPECT_EQ(launch_command(game), launch_command(id));
+#endif
+}

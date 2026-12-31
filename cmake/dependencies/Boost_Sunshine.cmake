@@ -53,6 +53,17 @@ if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.30")
     cmake_policy(SET CMP0167 NEW)  # Get BoostConfig.cmake from upstream
 endif()
 find_package(Boost CONFIG ${BOOST_VERSION} COMPONENTS ${BOOST_COMPONENTS})
+# Distro Boost packages (e.g. Fedora) do not export per-library targets for
+# header-only libraries. Provide them as aliases of Boost::headers so a system
+# Boost satisfies the component check instead of colliding with FetchContent.
+if(Boost_FOUND AND TARGET Boost::headers)
+    foreach(component IN ITEMS algorithm asio crc format function property_tree uuid preprocessor scope)
+        if(component IN_LIST BOOST_COMPONENTS AND NOT TARGET "Boost::${component}")
+            add_library("Boost::${component}" INTERFACE IMPORTED)
+            target_link_libraries("Boost::${component}" INTERFACE Boost::headers)
+        endif()
+    endforeach()
+endif()
 set(_boost_targets_missing FALSE)
 foreach(component IN LISTS BOOST_COMPONENTS)
     if(NOT TARGET "Boost::${component}")

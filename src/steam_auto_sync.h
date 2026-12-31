@@ -18,6 +18,7 @@ namespace platf::steam::autosync {
     int recent_max_age_days = 30;
     bool remove_uninstalled = true;
     bool include_tools = false;
+    bool include_shortcuts = false;
     std::vector<config::id_name_t> exclusions;
   };
 

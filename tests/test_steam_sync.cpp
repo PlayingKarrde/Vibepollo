@@ -326,3 +326,45 @@ TEST(SteamSync, RecentLimitAppliesAfterExclusionsAndToolFiltering) {
   ASSERT_EQ(selected.size(), 1);
   EXPECT_EQ(selected[0].app_id, 3);
 }
+
+TEST(SteamSync, ShortcutsAreImportedOnlyWhenOptedIn) {
+  platf::steam::game_t shortcut;
+  shortcut.app_id = 3000000001U;
+  shortcut.name = "Proton Emulator";
+  shortcut.app_type = "shortcut";
+  shortcut.installed = true;
+  platf::steam::game_t game;
+  game.app_id = 42;
+  game.name = "Game";
+  game.installed = true;
+
+  using platf::steam::sync::policy::filter_games;
+  EXPECT_EQ(filter_games({shortcut, game}, {}).size(), 1U);
+  // The tools opt-in does not import shortcuts.
+  EXPECT_EQ(filter_games({shortcut, game}, {}, true).size(), 1U);
+  // Shortcuts are user-added, so tool name heuristics do not filter them.
+  EXPECT_EQ(filter_games({shortcut, game}, {}, {false, true}).size(), 2U);
+  const std::vector<config::id_name_t> exclusions {{"3000000001", ""}};
+  EXPECT_EQ(filter_games({shortcut, game}, exclusions, {false, true}).size(), 1U);
+}
+
+TEST(SteamSync, ReconcileAddsShortcutAndRemovesItWhenOptedOut) {
+  platf::steam::game_t shortcut;
+  shortcut.app_id = 3000000001U;
+  shortcut.name = "Emulator";
+  shortcut.app_type = "shortcut";
+  shortcut.installed = true;
+  nlohmann::json root = {{"apps", nlohmann::json::array()}};
+
+  ASSERT_TRUE(platf::steam::sync::policy::reconcile(root, {shortcut}, false, {}, {false, true}));
+  ASSERT_EQ(root["apps"].size(), 1U);
+  EXPECT_EQ(root["apps"][0]["steam-id"], "3000000001");
+  EXPECT_EQ(root["apps"][0]["uuid"], platf::steam::sync::policy::canonical_steam_app_uuid(3000000001U));
+  EXPECT_EQ(root["apps"][0]["steam-app-type"], "shortcut");
+  EXPECT_EQ(root["apps"][0]["cmd"], platf::steam::launch_command(3000000001U));
+  EXPECT_FALSE(platf::steam::sync::policy::reconcile(root, {shortcut}, false, {}, {false, true}));
+
+  // Even with uninstall removal disabled, opting out removes managed shortcuts.
+  EXPECT_TRUE(platf::steam::sync::policy::reconcile(root, {shortcut}, false, {}, {false, false}));
+  EXPECT_TRUE(root["apps"].empty());
+}

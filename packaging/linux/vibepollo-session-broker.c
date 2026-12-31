@@ -1534,8 +1534,20 @@ static int execute_request(int argc, char **argv,
       // endpoints, so execute the handoff here.  Wrapping it in a transient
       // user unit can fail before Steam is reached when the broker itself is
       // running inside systemd's hardened system-service namespace.
-      char *const arguments[] = {"/usr/bin/steam", "-applaunch", argv[2], NULL};
-      execv("/usr/bin/steam", arguments);
+      unsigned long app_id = 0;
+      if (!parse_number(argv[2], 1, UINT32_MAX, &app_id)) return 126;
+      if (app_id & 0x80000000UL) {
+        // Non-Steam shortcuts (top bit set) are reachable only through the
+        // 64-bit rungameid URI; -applaunch accepts store app IDs only.
+        char uri[64];
+        const unsigned long long game_id = ((unsigned long long) app_id << 32) | 0x02000000ULL;
+        if (snprintf(uri, sizeof(uri), "steam://rungameid/%llu", game_id) >= (int) sizeof(uri)) return 126;
+        char *const arguments[] = {"/usr/bin/steam", uri, NULL};
+        execv("/usr/bin/steam", arguments);
+      } else {
+        char *const arguments[] = {"/usr/bin/steam", "-applaunch", argv[2], NULL};
+        execv("/usr/bin/steam", arguments);
+      }
       break;
     }
     case STEAM_BIG_PICTURE: {

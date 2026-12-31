@@ -5130,6 +5130,24 @@ their catalog.
 
 Default: `false`
 
+### steam_include_shortcuts
+
+Includes non-Steam games added to the Steam library with "Add a Non-Steam
+Game", including shortcuts created by other launchers and ROM managers.
+Vibepollo reads each local account's `userdata/<account>/config/shortcuts.vdf`
+and uses custom grid artwork when it exists. Shortcuts hidden in Steam, or
+whose absolute target executable no longer exists, are skipped.
+
+Shortcuts launch through the running Steam client
+(`steam://rungameid/<game id>`), so Steam applies the shortcut's start
+directory, launch options and compatibility tool. Stream-owned launch features
+that need a direct game launch (MangoHud frame limiting, Smooth Motion, HDR
+environment, Proton DualSense compatibility) cannot be applied to shortcuts.
+`steam_exclude_games` accepts shortcut IDs as shown in the game picker.
+Turning this option off removes auto-managed shortcut entries on the next sync.
+
+Default: `false`
+
 The manual application picker shows installed, importable Steam games by
 default, matching the Playnite picker. Vibepollo also reads Steam's local user
 play-history and `appinfo.vdf` caches to rank installed games for recent-game

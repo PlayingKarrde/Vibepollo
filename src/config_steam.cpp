@@ -123,6 +123,7 @@ namespace config {
     consume(vars, "steam_recent_max_age_days", result.recent_max_age_days);
     consume(vars, "steam_autosync_remove_uninstalled", result.autosync_remove_uninstalled);
     consume(vars, "steam_include_tools", result.include_tools);
+    consume(vars, "steam_include_shortcuts", result.include_shortcuts);
     parse_exclusions(vars, result);
 #if defined(__linux__)
     return normalize_steam_policy(result, true);
@@ -142,6 +143,7 @@ namespace config {
       .recent_max_age_days = steam.recent_max_age_days,
       .remove_uninstalled = steam.autosync_remove_uninstalled,
       .include_tools = steam.include_tools,
+      .include_shortcuts = steam.include_shortcuts,
       .exclusions = steam.exclude_games_meta,
     });
     if (!steam.enabled || !steam.auto_sync) {
@@ -168,11 +170,11 @@ namespace config {
         steam.recent_games,
         steam.recent_max_age_days,
         steam.exclude_games_meta,
-        steam.include_tools
+        {steam.include_tools, steam.include_shortcuts}
       );
       platf::steam::artwork::prepare(games, platf::appdata());
       const bool remove_missing = !steam.sync_all_installed || steam.autosync_remove_uninstalled;
-      if (platf::steam::sync::policy::reconcile(root, games, remove_missing, steam.exclude_games_meta, steam.include_tools, steam.sync_all_installed ? "installed" : "recent")) {
+      if (platf::steam::sync::policy::reconcile(root, games, remove_missing, steam.exclude_games_meta, {steam.include_tools, steam.include_shortcuts}, steam.sync_all_installed ? "installed" : "recent")) {
         confighttp::refresh_client_apps_cache(root);
       }
     } catch (...) {

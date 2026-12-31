@@ -13,6 +13,12 @@
 
 %undefine _hardened_build
 
+# The bundled NVIDIA TrueHDR runtime is private and loaded on demand. Do not
+# export its CUDA/cuDNN/NPP sonames, and do not require libcuda.so.1 for it,
+# so the package neither shadows system CUDA nor blocks non-NVIDIA hosts.
+%global __provides_exclude_from ^%{_libdir}/vibeshine/.*$
+%global __requires_exclude_from ^%{_libdir}/vibeshine/.*$
+
 # Define _metainfodir for OpenSUSE if not already defined
 %if 0%{?suse_version}
 %if !0%{?_metainfodir:1}
@@ -71,6 +77,20 @@ BuildRequires: pulseaudio-libs-devel
 BuildRequires: python3-jinja2
 BuildRequires: python3-setuptools
 BuildRequires: systemd-udev
+# Native KWin GPU bridge, web UI, and image conversion (mirrors the Arch PKGBUILD)
+BuildRequires: kwin-devel
+BuildRequires: libjpeg-turbo-devel
+BuildRequires: libpng-devel
+BuildRequires: libwebp-devel
+BuildRequires: nodejs-npm
+BuildRequires: qt6-qtbase-devel
+BuildRequires: sqlite-devel
+BuildRequires: vulkan-headers
+BuildRequires: wayland-protocols-devel
+%if 0%{?fedora} >= 45
+# Fedora ships shared Boost only; the build links it dynamically.
+BuildRequires: boost-devel
+%endif
 %{?sysusers_requires_compat}
 %endif
 
@@ -112,12 +132,20 @@ BuildRequires: gcc14-c++
 %global gcc_version 14
 %global cuda_version 12.9.1
 %global cuda_build 575.57.08
-%elif 0%{?fedora} >= 44
+%elif 0%{?fedora} == 44
 BuildRequires: gcc14
 BuildRequires: gcc14-c++
 %global gcc_version 14
 %global cuda_version 12.9.1
 %global cuda_build 575.57.08
+%elif 0%{?fedora} >= 45
+# Fedora 45 no longer packages gcc14, and CUDA 12.9 rejects newer host
+# compilers. CUDA 13.0 supports GCC 15 but drops Pascal (GTX 10-series).
+BuildRequires: gcc15
+BuildRequires: gcc15-c++
+%global gcc_version 15
+%global cuda_version 13.0.2
+%global cuda_build 580.95.05
 %endif
 %endif
 
@@ -139,7 +167,8 @@ BuildRequires: gcc14-c++
 %endif
 %endif
 
-%global cuda_dir %{_builddir}/cuda
+# Pass --define "cuda_dir /path" to reuse an already patched toolkit.
+%{!?cuda_dir:%global cuda_dir %{_builddir}/cuda}
 
 # Common runtime requirements
 Requires: miniupnpc >= 2.2.4
@@ -306,7 +335,11 @@ function install_cuda() {
 
 if [ -n "%{cuda_version}" ] && [[ " ${cuda_supported_architectures[@]} " =~ " ${architecture} " ]]; then
   install_cuda
-  cmake_args+=("-DSUNSHINE_ENABLE_CUDA=ON" "-DSUNSHINE_REQUIRE_CUDA_PASCAL=ON")
+  cmake_args+=("-DSUNSHINE_ENABLE_CUDA=ON")
+  # CUDA 13 removed Pascal device code generation.
+  if [ "$(echo "%{cuda_version}" | cut -d. -f1)" -lt 13 ]; then
+    cmake_args+=("-DSUNSHINE_REQUIRE_CUDA_PASCAL=ON")
+  fi
   cmake_args+=("-DCMAKE_CUDA_COMPILER:PATH=%{cuda_dir}/bin/nvcc")
   cmake_args+=("-DCMAKE_CUDA_HOST_COMPILER=gcc-%{gcc_version}")
 else
@@ -317,6 +350,10 @@ fi
 export BRANCH=%{branch}
 export BUILD_VERSION=%{build_semver}
 export COMMIT=%{commit}
+
+%if 0%{?fedora} >= 45
+cmake_args+=("-DBOOST_USE_STATIC=OFF" "-DSUNSHINE_SYSTEM_VULKAN_HEADERS=ON")
+%endif
 
 # Disable Vulkan on openSUSE Leap (shaderc/glslang not in official repos)
 %if 0%{?sle_version}
@@ -338,6 +375,9 @@ appstream-util validate %{buildroot}%{_metainfodir}/*.metainfo.xml
 desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
 
 %install
+# NVIDIA's prebuilt TrueHDR libNVCVImage.so ships a stale, partly empty RPATH
+# (/usr/local/cuda-12.8/...:). Tolerate only invalid/empty RPATHs for it.
+export QA_RPATHS=$(( 0x0002|0x0010 ))
 cd %{_builddir}/Sunshine/build
 %make_install
 # The shared CMake stage includes ALPM-only pretransaction files. RPM has its
@@ -435,7 +475,11 @@ vibepollo_unit_is_disabled() {
 }
 vibepollo_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  # systemd 262 rejects `systemctl show` for a bare template name; a masked
+  # template masks every instance, so query a placeholder instance instead.
+  vibepollo_load_unit=$1
+  case "$1" in *@.service) vibepollo_load_unit=${1%%@.service}@mask-probe.service ;; esac
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$vibepollo_load_unit" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
@@ -445,8 +489,10 @@ vibepollo_unit_is_masked() {
 vibepollo_restore_template_is_masked() {
   vibepollo_restore_mask=$(timeout --signal=KILL 5 systemctl is-enabled \
     'vibepollo-session-restore@.service' 2>/dev/null || true)
+  # systemd 262 rejects `systemctl show` for a bare template name. A masked
+  # template masks every instance, so query a placeholder instance instead.
   vibepollo_restore_load=$(timeout --signal=KILL 5 systemctl show \
-    'vibepollo-session-restore@.service' --property=LoadState 2>/dev/null) || return 1
+    'vibepollo-session-restore@mask-probe.service' --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_restore_mask" in
     masked | masked-runtime) [ "$vibepollo_restore_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;
@@ -3275,8 +3321,10 @@ vibepollo_package_open_owned_host_for_stop() {
 vibepollo_restore_template_is_masked() {
   vibepollo_restore_mask=$(timeout --signal=KILL 5 systemctl is-enabled \
     'vibepollo-session-restore@.service' 2>/dev/null || true)
+  # systemd 262 rejects `systemctl show` for a bare template name. A masked
+  # template masks every instance, so query a placeholder instance instead.
   vibepollo_restore_load=$(timeout --signal=KILL 5 systemctl show \
-    'vibepollo-session-restore@.service' --property=LoadState 2>/dev/null) || return 1
+    'vibepollo-session-restore@mask-probe.service' --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_restore_mask" in
     masked | masked-runtime) [ "$vibepollo_restore_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;
@@ -4734,8 +4782,19 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   timeout --signal=KILL 15 systemctl disable vibepollo.service vibepollo-prelogin.service vibepollo-machine-prepare.service 2>/dev/null || true
 fi
 
+# CMake installs /usr/bin/vibepollo as a symlink to the versioned binary
+# (vibepollo-<version>). Resolve it like the Arch hooks do, but only accept a
+# regular file that is the plain or versioned executable in the bindir.
+vibepollo_public_executable=$(readlink -f -- %{_bindir}/vibepollo 2>/dev/null) || vibepollo_public_executable=
+case "$vibepollo_public_executable" in
+  %{_bindir}/vibepollo | %{_bindir}/vibepollo-[0-9]*) ;;
+  *)
+    echo "error: native executable is missing or unsafe: %{_bindir}/vibepollo" >&2
+    exit 1
+    ;;
+esac
 for vibepollo_executable in \
-  %{_bindir}/vibepollo \
+  "$vibepollo_public_executable" \
   %{_prefix}/libexec/vibeshine/vibepollo-session-exec; do
   if [ ! -f "$vibepollo_executable" ] || [ -L "$vibepollo_executable" ]; then
     echo "error: native executable is missing or unsafe: $vibepollo_executable" >&2
@@ -5014,7 +5073,11 @@ vibepollo_preun_unit_is_disabled() {
 
 vibepollo_preun_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  # systemd 262 rejects `systemctl show` for a bare template name; a masked
+  # template masks every instance, so query a placeholder instance instead.
+  vibepollo_load_unit=$1
+  case "$1" in *@.service) vibepollo_load_unit=${1%%@.service}@mask-probe.service ;; esac
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$vibepollo_load_unit" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
@@ -7448,7 +7511,11 @@ vibepollo_host_is_stable_or_quiescent() {
 
 vibepollo_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  # systemd 262 rejects `systemctl show` for a bare template name; a masked
+  # template masks every instance, so query a placeholder instance instead.
+  vibepollo_load_unit=$1
+  case "$1" in *@.service) vibepollo_load_unit=${1%%@.service}@mask-probe.service ;; esac
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$vibepollo_load_unit" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
@@ -8330,6 +8397,7 @@ fi
 # Executables
 %attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-display-power
 %{_bindir}/vibepollo
+%{_bindir}/vibepollo-[0-9]*
 %{_bindir}/vibepollo-mangohud
 %{_bindir}/vibepollo-tray
 %{_sysconfdir}/xdg/autostart/vibepollo-tray.desktop
@@ -8353,6 +8421,8 @@ fi
 %attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-kwin-session-environment
 %attr(0750,root,vibepollo) %caps(cap_sys_admin,cap_sys_nice+p) %{_prefix}/libexec/vibeshine/vibepollo-host
 %attr(4755,root,root) %{_libdir}/libvibeshine-kwin-gpu.so
+# NVIDIA TrueHDR runtime bundle (loaded on demand)
+%{_libdir}/vibeshine/
 
 # Dedicated access group for the privileged virtual-display control socket
 %{_prefix}/lib/sysusers.d/vibeshine-vkms.conf

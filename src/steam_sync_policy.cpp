@@ -193,8 +193,12 @@ namespace platf::steam::sync::policy {
     return "53544541-4d00-5000-8000-" + suffix.str();
   }
 
-  bool is_importable(const game_t &game, bool include_tools) {
-    if (include_tools) {
+  bool is_importable(const game_t &game, import_filter_t filter) {
+    if (is_shortcut_app_id(game.app_id)) {
+      // Users added these deliberately; tool classification does not apply.
+      return filter.include_shortcuts;
+    }
+    if (filter.include_tools) {
       return true;
     }
     // Steam's manifest type is authoritative when present; these are not
@@ -225,18 +229,18 @@ namespace platf::steam::sync::policy {
            name != "steamworks common redistributables";
   }
 
-  std::vector<game_t> filter_games(const std::vector<game_t> &games, const std::vector<config::id_name_t> &exclusions, bool include_tools) {
+  std::vector<game_t> filter_games(const std::vector<game_t> &games, const std::vector<config::id_name_t> &exclusions, import_filter_t filter) {
     std::vector<game_t> result;
     for (const auto &game : games) {
-      if (is_importable(game, include_tools) && !excluded(game, exclusions)) {
+      if (is_importable(game, filter) && !excluded(game, exclusions)) {
         result.push_back(game);
       }
     }
     return result;
   }
 
-  std::vector<game_t> select_games(const std::vector<game_t> &games, bool sync_all_installed, int recent_games, int recent_max_age_days, const std::vector<config::id_name_t> &exclusions, bool include_tools, std::uint64_t now) {
-    auto selected = filter_games(games, exclusions, include_tools);
+  std::vector<game_t> select_games(const std::vector<game_t> &games, bool sync_all_installed, int recent_games, int recent_max_age_days, const std::vector<config::id_name_t> &exclusions, import_filter_t filter, std::uint64_t now) {
+    auto selected = filter_games(games, exclusions, filter);
     std::erase_if(selected, [sync_all_installed](const auto &game) {
       return !game.installed || (!sync_all_installed && game.last_played == 0);
     });
@@ -271,10 +275,10 @@ namespace platf::steam::sync::policy {
     return selected;
   }
 
-  bool reconcile(nlohmann::json &root, const std::vector<game_t> &input_games, bool remove_uninstalled, const std::vector<config::id_name_t> &exclusions, bool include_tools, const std::string &source) {
+  bool reconcile(nlohmann::json &root, const std::vector<game_t> &input_games, bool remove_uninstalled, const std::vector<config::id_name_t> &exclusions, import_filter_t filter, const std::string &source) {
     auto &entries = apps(root);
     bool changed = false;
-    const auto games = filter_games(input_games, exclusions, include_tools);
+    const auto games = filter_games(input_games, exclusions, filter);
     std::unordered_map<std::string, const game_t *> by_id;
     for (const auto &game : games) {
       by_id.emplace(std::to_string(game.app_id), &game);
@@ -318,10 +322,12 @@ namespace platf::steam::sync::policy {
         continue;
       }
       const auto name = app.value("name", std::string {});
-      const bool is_excluded = excluded(steam_id, name, exclusions);
+      const bool is_excluded = excluded(steam_id, name, exclusions) ||
+                               (parsed_id && is_shortcut_app_id(*parsed_id) && !filter.include_shortcuts);
       if (is_excluded) {
         // Exclusions are an explicit catalog policy and remove stale
         // auto-managed entries even when uninstall removal is disabled.
+        // Turning shortcut import off is the same kind of policy.
         it = entries.erase(it);
         changed = true;
         continue;

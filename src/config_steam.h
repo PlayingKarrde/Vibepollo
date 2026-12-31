@@ -18,6 +18,9 @@ namespace config {
     // Compatibility/runtime manifests are excluded by default. This opt-in
     // exists for users who intentionally expose Steam tools in their catalog.
     bool include_tools = false;
+    // Non-Steam games added to the Steam library are opt-in: launchers and
+    // ROM managers can add hundreds of shortcuts.
+    bool include_shortcuts = false;
     std::vector<std::string> exclude_games;
     std::vector<id_name_t> exclude_games_meta;
   };

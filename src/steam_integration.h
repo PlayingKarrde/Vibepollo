@@ -68,10 +68,33 @@ namespace platf::steam {
     std::uint64_t last_updated = 0;
   };
 
+  // Non-Steam games added to the Steam library ("shortcuts"). Steam always
+  // sets the top bit of a shortcut's 32-bit app ID, so shortcut IDs never
+  // collide with store app IDs and can share the same catalog identity.
+  constexpr bool is_shortcut_app_id(std::uint32_t app_id) {
+    return (app_id & 0x80000000U) != 0;
+  }
+
+  // Shortcuts launch through steam://rungameid/ with this 64-bit game ID;
+  // `steam -applaunch` only accepts store app IDs.
+  constexpr std::uint64_t shortcut_game_id(std::uint32_t app_id) {
+    return (static_cast<std::uint64_t>(app_id) << 32) | 0x02000000U;
+  }
+
+  // Steam's ID for a shortcut whose shortcuts.vdf entry predates the stored
+  // appid field: CRC-32 of the quoted Exe followed by AppName, top bit set.
+  std::uint32_t shortcut_app_id(std::string_view exe, std::string_view name);
+
+  // Parse a binary userdata/<account>/config/shortcuts.vdf. Hidden entries
+  // and entries whose absolute executable no longer exists are skipped.
+  // Returned records have app_type "shortcut" and no direct-launch metadata.
+  std::vector<game_t> parse_shortcuts(const std::vector<std::uint8_t> &data);
+
   // Discover installed games from the supplied Steam roots. A root may be a
   // Steam installation directory or a steamapps directory. Duplicate app IDs
   // are collapsed deterministically. If roots is empty, common OS locations
-  // are searched.
+  // are searched. Non-Steam shortcuts from every local Steam account are
+  // included; sync policy decides whether they are imported.
   std::vector<game_t> discover(const std::vector<std::filesystem::path> &roots = {});
   // Discover installed games plus games recorded in Steam's local user
   // library/play-history metadata. This remains entirely local and does not

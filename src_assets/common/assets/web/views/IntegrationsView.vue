@@ -49,6 +49,7 @@ interface SteamStatus {
   autosync_remove_uninstalled?: boolean;
   remove_uninstalled?: boolean;
   include_tools?: boolean;
+  include_shortcuts?: boolean;
   exclude_games?: Array<{ id?: string; name?: string }> | string[] | number;
 }
 
@@ -74,6 +75,7 @@ interface SteamGame {
   excluded?: boolean;
   filtered?: boolean;
   app_type?: string;
+  shortcut?: boolean;
   installed?: boolean;
   last_played?: number;
   playtime_minutes?: number;
@@ -367,6 +369,8 @@ const filteredSteamGames = computed(() => {
       // through the same discovery endpoint. Keep those implementation details
       // out of the normal game picker unless the advanced import policy is on.
       if (game.installed === false) return false;
+      // Non-Steam shortcuts have their own opt-in; tools mode does not show them.
+      if (game.shortcut === true && game.filtered) return false;
       if (game.filtered && !steamIncludeToolsEnabled()) return false;
       const excluded = gameExcluded(game);
       if (steamGameFilter.value === 'included' && excluded) return false;
@@ -434,6 +438,10 @@ function steamRemoveUninstalledEnabled(): boolean {
 
 function steamIncludeToolsEnabled(): boolean {
   return steam.value?.include_tools === true;
+}
+
+function steamIncludeShortcutsEnabled(): boolean {
+  return steam.value?.include_shortcuts === true;
 }
 
 async function loadSteamGames(resetDraft = true): Promise<void> {
@@ -1191,6 +1199,20 @@ async function setSteamRecentPolicy(
   }
 }
 
+async function setSteamIncludeShortcuts(value: boolean): Promise<void> {
+  try {
+    await apiPatch('/api/config', { steam_include_shortcuts: value });
+    if (steam.value) steam.value.include_shortcuts = value;
+    notice.value = t('ui.integrations.notices.providerUpdated');
+    await loadSteamGames(false);
+  } catch (cause) {
+    errors.value = {
+      ...errors.value,
+      steam: message(cause, t('ui.integrations.errors.providerUpdateFailed')),
+    };
+  }
+}
+
 async function setSteamIncludeTools(value: boolean): Promise<void> {
   try {
     await apiPatch('/api/config', { steam_include_tools: value });
@@ -1503,6 +1525,23 @@ function libraryRequest(
                   <span>{{ t('ui.integrations.steam.daysUnit') }}</span>
                 </div>
               </SettingRow>
+              <SettingRow
+                class="steam-setting-row"
+                :label="t('ui.integrations.steam.includeShortcuts')"
+                :description="t('ui.integrations.steam.includeShortcutsDescription')"
+                control-id="steam-include-shortcuts"
+              >
+                <label class="vs-switch">
+                  <input
+                    id="steam-include-shortcuts"
+                    type="checkbox"
+                    :checked="steamIncludeShortcutsEnabled()"
+                    @change="setSteamIncludeShortcuts(($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="vs-switch__track" aria-hidden="true" />
+                  <span class="vs-sr-only">{{ t('ui.integrations.steam.includeShortcuts') }}</span>
+                </label>
+              </SettingRow>
               <details class="integration-advanced">
                 <summary>{{ t('ui.integrations.steam.advancedSettings') }}</summary>
                 <SettingRow
@@ -1613,7 +1652,10 @@ function libraryRequest(
                     <strong>{{ steamGameName(game) }}</strong>
                     <small>
                       {{ t('ui.integrations.steam.appId', { id: steamGameId(game) }) }}
-                      <template v-if="game.filtered">
+                      <template v-if="game.shortcut">
+                        · {{ t('ui.integrations.steam.nonSteamGame') }}</template
+                      >
+                      <template v-else-if="game.filtered">
                         · {{ t('ui.integrations.steam.filteredTool') }}</template
                       >
                     </small>
